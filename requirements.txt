@@ -1,0 +1,6 @@
+streamlit
+OpenDartReader
+pandas
+plotly
+python-dotenv
+finance-datareader
