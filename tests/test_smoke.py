@@ -676,5 +676,105 @@ class ChartsTest(unittest.TestCase):
         self.assertTrue(charts.create_peer_scatter(pd.DataFrame(), "x", "y").data == ())
 
 
+class RegressionFixTest(unittest.TestCase):
+    def test_db_recovers_after_external_delete_and_concurrent_init(self):
+        import concurrent.futures
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "cache.db")
+            db.init_db(db_path)
+            db.set_finstate("00126380", 2025, "11013", [{"account_nm": "매출액"}], db_path=db_path)
+            self.assertEqual(db.count_finstate(db_path=db_path), 1)
+
+            # 외부에서 DB 파일 삭제 시 _connect가 스키마를 자동 재생성해야 함
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                p = db_path + suffix
+                if os.path.exists(p):
+                    os.remove(p)
+
+            def worker(idx):
+                db.set_finstate("00126380", 2020 + idx, "11013", [{"idx": idx}], db_path=db_path)
+                return db.get_finstate("00126380", 2020 + idx, "11013", db_path=db_path)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                results = list(ex.map(worker, range(8)))
+            self.assertEqual(len(results), 8)
+            self.assertTrue(all(r and r["records"] for r in results))
+
+    def test_fetch_all_quarters_skips_reader_when_all_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "cache.db")
+            db.init_db(db_path)
+            for rcode in config.REPORT_CODES.values():
+                db.set_finstate("00126380", 2024, rcode, [{"account_nm": "매출액"}], db_path=db_path)
+
+            created = []
+            with mock.patch.dict(os.environ, {"FINANCE_DB_PATH": db_path}), \
+                    mock.patch.object(dart_client.config, "get_current_year", return_value=2026), \
+                    mock.patch.object(dart_client, "_create_reader", side_effect=lambda k: created.append(k)):
+                results = dart_client.fetch_all_quarters_concurrently("KEY", "00126380", 2024, 2024)
+            self.assertEqual(len(results), 4)
+            self.assertEqual(created, [])
+
+    def test_prepare_price_df_drops_nan_close_and_normalizes_numeric_stock_code(self):
+        records = [
+            {"date": "2026-12-24", "close": 120000.0, "change": 0.01},
+            {"date": "2026-12-26", "close": None, "change": 0.0},
+        ]
+        df = dart_client.prepare_price_df(pd.DataFrame(records))
+        self.assertEqual(len(df), 1)
+        self.assertEqual(float(df.iloc[-1]["Close"]), 120000.0)
+
+        norm = dart_client._normalize_corp_codes_df(pd.DataFrame([
+            {"corp_code": 126380, "corp_name": "삼성전자", "stock_code": 5930},
+            {"corp_code": 1, "corp_name": "비상장", "stock_code": float("nan")},
+        ]))
+        self.assertEqual(list(norm["stock_code"]), ["005930", ""])
+
+    def test_valuation_stats_handles_none_latest(self):
+        records = [
+            {"per": 10.0, "pbr": 1.0, "psr": 2.0},
+            {"per": None, "pbr": 1.5, "psr": None},
+        ]
+        stats = calculator.calculate_valuation_stats(records)
+        self.assertEqual(stats["per"]["current"], 0.0)
+        self.assertIsNone(stats["per"]["percentile"])
+        self.assertEqual(stats["pbr"]["current"], 1.5)
+
+    def test_ai_config_does_not_expose_key_and_masks_errors_and_retries_404_without_model_word(self):
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "secret-test-key-123", "GEMINI_MODEL": ""}, clear=False):
+            cfg = ai_summary.get_config()
+        self.assertTrue(cfg["has_key"])
+        self.assertNotIn("api_key", cfg)
+
+        calls = []
+
+        class FakeModels:
+            def generate_content(self, model, contents, config):
+                calls.append(model)
+                if len(calls) == 1:
+                    raise RuntimeError("404 NOT_FOUND: Requested entity was not found.")
+                raise RuntimeError("403 PERMISSION_DENIED for key secret-test-key-123")
+
+        class FakeClient:
+            def __init__(self, api_key):
+                self.models = FakeModels()
+
+        class FakeGenai:
+            Client = FakeClient
+
+        class FakeTypes:
+            @staticmethod
+            def GenerateContentConfig(**kwargs):
+                return kwargs
+
+        with mock.patch.object(ai_summary, "_load_genai_sdk", return_value=(FakeGenai, FakeTypes)):
+            ok, text, _ = ai_summary.generate_insight("ctx", api_key="secret-test-key-123", model="gemini-3.5-flash-lite")
+        self.assertFalse(ok)
+        self.assertEqual(len(calls), 2)  # 404 without "model" word triggered fallback
+        self.assertNotIn("secret-test-key-123", text)
+        self.assertIn("***", text)
+
+
 if __name__ == "__main__":
     unittest.main()
