@@ -15,6 +15,7 @@ import datetime
 import json
 import os
 import sqlite3
+import threading
 
 from config import DEFAULT_DB_PATH
 
@@ -59,7 +60,19 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 """
 
-_INITIALIZED_PATHS = set()
+_INITIALIZED_INODES = {}
+_INIT_LOCK = threading.Lock()
+
+
+def _file_identity(path):
+    """파일 기반 DB의 (st_dev, st_ino) 반환. 파일이 없거나 0바이트면 None."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if st.st_size == 0:
+        return None
+    return (st.st_dev, st.st_ino)
 
 
 def get_db_path(db_path=None):
@@ -100,37 +113,54 @@ def hours_since(ts, now=None):
     return (now - dt).total_seconds() / 3600.0
 
 
+def _is_file_path(path):
+    return path != ":memory:" and not str(path).startswith("file:")
+
+
 def _ensure_parent_dir(path):
-    if path == ":memory:" or path.startswith("file:"):
+    if not _is_file_path(path):
         return
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
 
 
-def init_db(db_path=None):
-    """DB 디렉터리·스키마를 준비하고 실제 경로를 반환한다. 여러 번 불러도 안전."""
-    path = get_db_path(db_path)
+def _init_db_unlocked(path, abs_path):
     _ensure_parent_dir(path)
     conn = sqlite3.connect(path, timeout=30)
     try:
-        if path != ":memory:":
+        conn.execute("PRAGMA busy_timeout=30000")
+        if _is_file_path(path):
             conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_SCHEMA)
         conn.commit()
     finally:
         conn.close()
-    _INITIALIZED_PATHS.add(os.path.abspath(path))
+    _INITIALIZED_INODES[abs_path] = _file_identity(abs_path) if _is_file_path(path) else True
+
+
+def init_db(db_path=None):
+    """DB 디렉터리·스키마를 준비하고 실제 경로를 반환한다. 여러 번·멀티스레드에서 불러도 안전."""
+    path = get_db_path(db_path)
+    abs_path = os.path.abspath(path) if _is_file_path(path) else path
+    with _INIT_LOCK:
+        _init_db_unlocked(path, abs_path)
     return path
 
 
 def _connect(db_path=None):
     path = get_db_path(db_path)
-    abs_path = os.path.abspath(path) if path != ":memory:" else path
-    if abs_path not in _INITIALIZED_PATHS:
-        init_db(path)
+    is_file = _is_file_path(path)
+    abs_path = os.path.abspath(path) if is_file else path
+    cur_id = _file_identity(abs_path) if is_file else True
+    if cur_id is None or _INITIALIZED_INODES.get(abs_path) != cur_id:
+        with _INIT_LOCK:
+            cur_id = _file_identity(abs_path) if is_file else True
+            if cur_id is None or _INITIALIZED_INODES.get(abs_path) != cur_id:
+                _init_db_unlocked(path, abs_path)
     _ensure_parent_dir(path)
     conn = sqlite3.connect(path, timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.row_factory = sqlite3.Row
     return conn
 

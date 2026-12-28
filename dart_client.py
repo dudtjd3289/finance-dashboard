@@ -63,9 +63,9 @@ def _normalize_corp_codes_df(df):
         )
     if "stock_code" in df.columns:
         def _norm_stock(x):
-            if not isinstance(x, str):
+            if pd.isna(x):
                 return ""
-            s = x.strip()
+            s = str(x).strip().split(".")[0]
             return s.zfill(6) if s.isdigit() else ""
         df["stock_code"] = df["stock_code"].apply(_norm_stock)
     return df
@@ -114,7 +114,11 @@ def should_use_cached_shares(entry, year, refresh=False, now=None):
 
 def get_corp_codes(api_key, force_refresh=False, now=None):
     """DART 전체 기업 목록(DataFrame). SQLite meta에 캐시하며 하루에 한 번 갱신한다."""
-    entry = db.get_meta("corp_codes")
+    entry = None
+    try:
+        entry = db.get_meta("corp_codes")
+    except Exception:
+        entry = None
     if (
         entry is not None
         and not force_refresh
@@ -129,7 +133,10 @@ def get_corp_codes(api_key, force_refresh=False, now=None):
         df = _normalize_corp_codes_df(dart.corp_codes)
         if df is None or df.empty:
             raise RuntimeError("DART 기업 목록이 비어 있습니다.")
-        db.set_meta("corp_codes", df_to_records(df))
+        try:
+            db.set_meta("corp_codes", df_to_records(df))
+        except Exception:
+            pass
         return df
     except Exception:
         # 오프라인·일시 오류 시 만료된 캐시라도 있으면 사용
@@ -239,6 +246,9 @@ def prepare_price_df(df):
     if "Close" not in df.columns:
         return pd.DataFrame()
     df["Close"] = pd.to_numeric(df["Close"], errors="coerce")
+    df = df.dropna(subset=["Close"])
+    if df.empty:
+        return pd.DataFrame()
     if "Change" not in df.columns:
         df["Change"] = 0.0
     df["Change"] = pd.to_numeric(df["Change"], errors="coerce").fillna(0.0)
@@ -292,11 +302,22 @@ def fetch_all_quarters_concurrently(api_key, corp_code, start_year, end_year, re
         for q in config.QUARTER_ORDER:
             tasks.append((yr, config.REPORT_CODES[q], f"{q}{str(yr)[2:]}"))
 
-    # OpenDartReader 생성 시 corp_codes 파일 캐시를 준비하므로 첫 생성은 메인 스레드에서 한 번만 수행
-    try:
-        _create_reader(api_key)
-    except Exception:
-        pass
+    # 캐시 미스가 1건 이상 있을 때만 메인 스레드에서 OpenDartReader corp_codes 캐시 워밍업 수행
+    needs_fetch = False
+    for yr, rcode, _ in tasks:
+        try:
+            entry = db.get_finstate(corp_code, yr, rcode)
+        except Exception:
+            entry = None
+        if not should_use_cached_finstate(entry, yr, refresh=refresh):
+            needs_fetch = True
+            break
+
+    if needs_fetch:
+        try:
+            _create_reader(api_key)
+        except Exception:
+            pass
 
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
