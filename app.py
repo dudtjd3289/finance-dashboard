@@ -11,6 +11,7 @@
 """
 
 import datetime
+import hashlib
 import html
 import os
 
@@ -354,7 +355,7 @@ def render_peer_tab(corp_codes, main_end_year, refresh_flag):
     )
     extra_items = []
     if extra_query:
-        matches = corp_codes[corp_codes["corp_name"].str.contains(extra_query, case=False, na=False)].copy()
+        matches = corp_codes[corp_codes["corp_name"].str.contains(extra_query, case=False, na=False, regex=False)].copy()
         matches["stock_code_str"] = matches["stock_code"].apply(
             lambda x: str(x).strip() if isinstance(x, str) else ""
         )
@@ -619,7 +620,7 @@ else:
             selected_stock_code = ""
 
             if search_query:
-                matches = corp_codes[corp_codes['corp_name'].str.contains(search_query, case=False, na=False)].copy()
+                matches = corp_codes[corp_codes['corp_name'].str.contains(search_query, case=False, na=False, regex=False)].copy()
                 matches['is_listed'] = matches['stock_code'].apply(
                     lambda x: isinstance(x, str) and len(x.strip()) == 6 and x.strip().isdigit()
                 )
@@ -631,16 +632,23 @@ else:
                 matches = matches.sort_values(by=sort_cols, ascending=ascending)
 
                 if not matches.empty:
+                    top_matches = matches.head(15).reset_index(drop=True)
                     options = []
-                    for idx, row in matches.head(15).iterrows():
+                    for _, row in top_matches.iterrows():
                         stock = row['stock_code']
                         stock_str = stock.strip() if isinstance(stock, str) else ""
-                        suffix = f"({stock_str})" if stock_str else "(비상장)"
+                        if stock_str:
+                            suffix = f"({stock_str})"
+                        else:
+                            suffix = f"(비상장 · {str(row['corp_code']).strip()})"
                         options.append(f"{row['corp_name']} {suffix}")
 
-                    selected_option = st.selectbox("🎯 상세 대상을 최종 선택해 주세요:", options)
-                    selected_index = options.index(selected_option)
-                    selected_row = matches.iloc[selected_index]
+                    selected_index = st.selectbox(
+                        "🎯 상세 대상을 최종 선택해 주세요:",
+                        options=list(range(len(options))),
+                        format_func=lambda i: options[i],
+                    )
+                    selected_row = top_matches.iloc[selected_index]
 
                     selected_corp_code = str(selected_row['corp_code']).strip()
                     selected_corp_name = str(selected_row['corp_name'])
@@ -1018,7 +1026,8 @@ else:
                             with st.expander("📋 Gemini에 전달할 데이터 미리보기", expanded=False):
                                 st.code(ai_context, language="text")
 
-                            ai_key = (corp_code, str(latest_valid_label), gemini_cfg["model"])
+                            ctx_hash = hashlib.sha256(ai_context.encode("utf-8")).hexdigest()[:12]
+                            ai_key = (corp_code, str(latest_valid_label), gemini_cfg["model"], ctx_hash)
                             ai_cache = st.session_state.setdefault("ai_reports", {})
                             gen_clicked = st.button("✨ Gemini 재무·공시 인사이트 생성", key="ai_generate")
 

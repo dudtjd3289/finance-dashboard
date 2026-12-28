@@ -401,7 +401,8 @@ def calculate_valuation_stats(valuation_records, keys=("per", "pbr", "psr")):
             if n % 2 == 1
             else (vals_sorted[n // 2 - 1] + vals_sorted[n // 2]) / 2.0
         )
-        latest_val = float(valuation_records[-1].get(key, 0.0)) if valuation_records else 0.0
+        raw_latest = valuation_records[-1].get(key) if valuation_records else None
+        latest_val = float(raw_latest) if raw_latest is not None else 0.0
         percentile = None
         if latest_val > 0:
             below = sum(1 for v in vals_sorted if v <= latest_val)

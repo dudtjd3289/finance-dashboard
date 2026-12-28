@@ -18,17 +18,21 @@ SYSTEM_INSTRUCTION = (
 )
 
 
-def get_config():
-    """현재 환경의 Gemini 설정. 키 값 자체는 반환하지 않고 설정 여부만 노출한다."""
+def _get_api_key():
+    """내부 전용: .env를 로드해 GEMINI_API_KEY 문자열을 읽는다."""
     try:
         from dotenv import load_dotenv
         load_dotenv()
     except Exception:
         pass
-    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    return (os.getenv("GEMINI_API_KEY") or "").strip()
+
+
+def get_config():
+    """현재 환경의 Gemini 설정. 키 값 자체는 반환하지 않고 설정 여부만 노출한다."""
+    api_key = _get_api_key()
     model = (os.getenv("GEMINI_MODEL") or "").strip() or DEFAULT_GEMINI_MODEL
     return {
-        "api_key": api_key,
         "has_key": bool(api_key),
         "model": model,
     }
@@ -57,9 +61,15 @@ def _fmt_pct(val):
 
 
 def _fmt_mult(val):
-    if val is None or float(val) <= 0:
+    if val is None:
         return "N/A"
-    return f"{float(val):.2f}배"
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "N/A"
+    if num <= 0:
+        return "N/A"
+    return f"{num:.2f}배"
 
 
 def build_context(corp_name, stock_code="", corp_code="", q_labels=None, quarterly_series=None,
@@ -203,16 +213,22 @@ def _load_genai_sdk():
 
 def _is_model_unavailable_error(exc):
     """모델 폐지·미존재(404/NOT_FOUND) 오류인지 판별해 대체 모델로 재시도할지 결정한다."""
+    if getattr(exc, "code", None) == 404 or getattr(exc, "status_code", None) == 404:
+        return True
     msg = str(exc).lower()
-    if "model" not in msg:
-        return False
-    return (
-        "404" in msg
-        or "not_found" in msg
-        or "not found" in msg
-        or "no longer available" in msg
-        or "not supported" in msg
-    )
+    if "404" in msg or "not_found" in msg or "not found" in msg:
+        return True
+    if "model" in msg and ("no longer available" in msg or "not supported" in msg):
+        return True
+    return False
+
+
+def _sanitize_error(exc, api_key):
+    """오류 메시지에 API 키가 포함되더라도 UI에 노출되지 않도록 마스킹한다."""
+    text = f"{type(exc).__name__}: {exc}"
+    if api_key:
+        text = text.replace(api_key, "***")
+    return text
 
 
 def _candidate_models(configured_model):
@@ -231,7 +247,7 @@ def generate_insight(context_text, api_key=None, model=None):
     ok=False일 때 text는 UI에 그대로 보여 줄 친절한 안내 메시지다.
     """
     cfg = get_config()
-    key = (api_key if api_key is not None else cfg["api_key"] or "").strip()
+    key = (api_key if api_key is not None else _get_api_key()).strip()
     model_name = (model or cfg["model"] or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
 
     if not key:
@@ -272,12 +288,13 @@ def generate_insight(context_text, api_key=None, model=None):
                 return False, "Gemini가 빈 응답을 반환했습니다. 잠시 후 다시 시도해 주세요.", candidate
             return True, text, candidate
         except Exception as e:
+            safe_err = _sanitize_error(e, key)
             if _is_model_unavailable_error(e):
-                unavailable_notes.append(f"{candidate}: {type(e).__name__}: {e}")
+                unavailable_notes.append(f"{candidate}: {safe_err}")
                 continue
             return (
                 False,
-                f"Gemini 호출 중 오류가 발생했습니다: {type(e).__name__}: {e}\n\n"
+                f"Gemini 호출 중 오류가 발생했습니다: {safe_err}\n\n"
                 "API 키·크레딧·모델명(`GEMINI_MODEL`) 설정을 확인한 뒤 다시 시도해 주세요.",
                 candidate,
             )
